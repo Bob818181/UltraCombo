@@ -65,6 +65,12 @@ typedef struct {
     int power_full;
     const char *power_name;
     uint32_t vars, vars_len;    // range of game variables for netplay's quick check
+    // The stage background (hdbg.c): the stage file's table of pointers,
+    // each relative to itself ([0] the key frames, [1] the per-tile scroll
+    // table, [2...] a frame per camera position); the camera's position (32-bit),
+    // the stage number (byte) indexing a table of 16-bit divisors that turn it
+    // into eighths of a frame; the background's vertical offset in lines (signed byte).
+    uint32_t bg_table, bg_camera, bg_stage, bg_camera_div, bg_vscroll;
 
     // Operator adjustments on the disk: adj_len bytes at adj_data, the first
     // set once they were edited, with the game's checksum of them at adj_sum.

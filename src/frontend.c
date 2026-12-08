@@ -22,6 +22,7 @@
 #include "rec.h"
 #include "game.h"
 #include "video.h"
+#include "hdbg.h"
 #include "shaders.h"
 #include "version.h"
 #include <SDL2/SDL.h>
@@ -235,7 +236,10 @@ static void present(const char *status)
     draw_perf(ov);
     draw_menu(ov);
     osd_draw(ov, status);           // after the menu: messages show over it too
-    video_present(px, ov, cfg.filter, cfg.scale_mode);
+    int hw, hh;
+    const uint32_t *hd = hdbg_render(&hw, &hh);
+    if (hd) video_present_size(hd, hw, hh, ov, cfg.filter, cfg.scale_mode);
+    else video_present(px, ov, cfg.filter, cfg.scale_mode);
 }
 
 static void screenshot(void)

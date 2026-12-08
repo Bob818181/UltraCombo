@@ -1,6 +1,7 @@
 // UltraCombo: native frontend for the Killer Instinct arcade games (game.h).
 #include "config.h"
 #include "cpu.h"
+#include "hdbg.h"
 #include "ide.h"
 #include "machine.h"
 #include "mem.h"
@@ -347,12 +348,14 @@ void to_rgb(uint32_t *dst)
 static void save_ppm(const char *path)
 {
     static uint32_t px[320 * 240];
-    to_rgb(px);
+    int w = 320, h = 240;
+    const uint32_t *p = hdbg_render(&w, &h);       // the HD picture when there is one
+    if (!p) { to_rgb(px); p = px; w = 320; h = 240; }
     FILE *f = fopen(path, "wb");
     if (!f) return;
-    fprintf(f, "P6\n320 240\n255\n");
-    for (int i = 0; i < 320 * 240; i++) {
-        uint8_t c[3] = { px[i] >> 16, px[i] >> 8, px[i] };
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        uint8_t c[3] = { p[i] >> 16, p[i] >> 8, p[i] };
         fwrite(c, 1, 3, f);
     }
     fclose(f);

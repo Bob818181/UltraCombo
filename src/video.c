@@ -29,13 +29,20 @@ static bool sdl_init(void)
     return ren_game && ren_over;
 }
 
-static void sdl_present(const uint32_t *game, const uint32_t *overlay, int filter, int scale_mode)
+static void sdl_present(const uint32_t *game, int gw, int gh, const uint32_t *overlay, int filter, int scale_mode)
 {
+    static int tw = 320, th = 240;
+    if (gw != tw || gh != th) {             // an HD picture (hdbg.c)
+        SDL_Texture *t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, gw, gh);
+        if (!t) return;
+        SDL_DestroyTexture(ren_game);
+        ren_game = t; tw = gw; th = gh;
+    }
     if (scale_mode == SCALE_STRETCH) SDL_RenderSetLogicalSize(ren, 0, 0);
     else SDL_RenderSetLogicalSize(ren, 320, 240);
     SDL_RenderSetIntegerScale(ren, scale_mode == SCALE_INTEGER);
     SDL_SetTextureScaleMode(ren_game, filter == FILTER_SMOOTH ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-    SDL_UpdateTexture(ren_game, NULL, game, 320 * 4);
+    SDL_UpdateTexture(ren_game, NULL, game, gw * 4);
     SDL_UpdateTexture(ren_over, NULL, overlay, 320 * 4);
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
     SDL_RenderClear(ren);
@@ -233,8 +240,9 @@ static SDL_Rect viewport(int w, int h, int scale_mode)
     return r;
 }
 
-static void gl_present(const uint32_t *game, const uint32_t *overlay, int filter, int scale_mode)
+static void gl_present(const uint32_t *game, int gw, int gh, const uint32_t *overlay, int filter, int scale_mode)
 {
+    static int tw = 320, th = 240;
     int w, h;
     SDL_GL_GetDrawableSize(win, &w, &h);
     SDL_Rect v = viewport(w, h, scale_mode);
@@ -248,7 +256,7 @@ static void gl_present(const uint32_t *game, const uint32_t *overlay, int filter
     p_glEnableVertexAttribArray(0);
     p_glActiveTexture(GL_TEXTURE0);
 
-    if (shader_active()) {
+    if (shader_active() && gw == 320 && gh == 240) {
         shader_render(game, v, h);
         p_glViewport(v.x, h - v.y - v.h, v.w, v.h);
         p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
@@ -263,9 +271,13 @@ static void gl_present(const uint32_t *game, const uint32_t *overlay, int filter
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         last_filter = filter;
     }
-    p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 320, 240, GL_BGRA, GL_UNSIGNED_BYTE, game);
+    if (gw != tw || gh != th) {             // an HD picture (hdbg.c)
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gw, gh, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+        tw = gw; th = gh;
+    }
+    p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gw, gh, GL_BGRA, GL_UNSIGNED_BYTE, game);
     p_glUseProgram(prog[filter]);
-    p_glUniform2f(p_glGetUniformLocation(prog[filter], "src"), 320, 240);
+    p_glUniform2f(p_glGetUniformLocation(prog[filter], "src"), (GLfloat)gw, (GLfloat)gh);
     p_glUniform2f(p_glGetUniformLocation(prog[filter], "dst"), (GLfloat)v.w, (GLfloat)v.h);
     p_glDisable(GL_BLEND);
     p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -303,8 +315,13 @@ void video_set_vsync(bool on)
 
 void video_present(const uint32_t *game, const uint32_t *overlay, int filter, int scale_mode)
 {
-    if (use_gl) gl_present(game, overlay, filter, scale_mode);
-    else sdl_present(game, overlay, filter, scale_mode);
+    video_present_size(game, 320, 240, overlay, filter, scale_mode);
+}
+
+void video_present_size(const uint32_t *game, int w, int h, const uint32_t *overlay, int filter, int scale_mode)
+{
+    if (use_gl) gl_present(game, w, h, overlay, filter, scale_mode);
+    else sdl_present(game, w, h, overlay, filter, scale_mode);
 }
 
 const char *video_backend(void) { return use_gl ? "OpenGL" : "SDL renderer"; }
