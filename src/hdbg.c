@@ -21,6 +21,7 @@
 #include "machine.h"
 #include "mem.h"
 #include "third_party/stb_image.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,21 +203,23 @@ static uint32_t rgb(uint16_t p)
     return (r << 19 | (r >> 2) << 16) | (g << 11 | (g >> 2) << 8) | (b << 3 | b >> 2);
 }
 
-const uint32_t *hdbg_render(int *out_w, int *out_h)
+// Whether shown pixel p is background pixel b (through the colour table when
+// there is one: each channel within one step of it).
+static bool matches(uint16_t p, uint16_t b, uint8_t lut[3][32])
 {
-    if (!cfg.hd_backgrounds || !game.bg_table || !game.bg_camera || !game.bg_camera_div) return NULL;
-    if (!stage_check() || !st.have_dir) return NULL;
+    if (!lut) return p == b;
+    for (int c = 0; c < 3; c++) {
+        int d = (p >> (5 * c) & 31) - lut[c][b >> (5 * c) & 31];
+        if (d < -1 || d > 1) return false;
+    }
+    return true;
+}
 
-    const uint16_t *fb = video_base();
-    int stage = ram2[game.bg_stage];
-    uint16_t div;
-    memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
-    int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
-    if (cam > last) cam = last;
-    int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
-
-    // the camera position of each row of tiles: the one that matches the most pixels
-    int row_k[30], row_ok = 0;
+// The camera position of each row of tiles: the one that matches the most
+// pixels. Returns how many rows have an HD image.
+static int search_rows(const uint16_t *fb, int cam, int last, int vy, uint8_t lut[3][32], int row_k[30])
+{
+    int row_ok = 0;
     for (int ty = 0; ty < 30; ty++) {
         int best = -1, best_hits = 320 * 8 / 4;  // a quarter at least: fighters cover the rest
         for (int d = 0; d <= 2 * SEARCH; d++) {
@@ -230,7 +233,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
                     int sy = y + vy;
                     if (sy < 0 || sy >= 240) continue;
                     for (int x = tx * 8; x < tx * 8 + 8; x++)
-                        hits += (fb[sy * 320 + x] & 0x7fff) == bg_pixel(f, x, y, s);
+                        hits += matches(fb[sy * 320 + x] & 0x7fff, bg_pixel(f, x, y, s), lut);
                 }
             }
             if (hits > best_hits) { best_hits = hits; best = k; }
@@ -238,9 +241,201 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
         row_k[ty] = best;
         if (best >= 0 && hd_frame(best >> 3)) row_ok++;
     }
+    return row_ok;
+}
+
+// Learns the colour table from the rows' positions k[]: for each channel and
+// drawn value, the shown value seen most often. False if the picture doesn't
+// follow one table (not the background, or recoloured some other way).
+static bool learn_lut(const uint16_t *fb, const int k[30], int vy, uint8_t lut[3][32])
+{
+    static uint32_t hist[3][32][32];
+    memset(hist, 0, sizeof hist);
+    for (int ty = 0; ty < 30; ty++) {
+        if (k[ty] < 0) continue;
+        const uint16_t *f = frame(k[ty] >> 3);
+        if (!f) continue;
+        for (int y = ty * 8; y < ty * 8 + 8; y += 2) {
+            int sy = y + vy;
+            if (sy < 0 || sy >= 240) continue;
+            for (int x = 0; x < 320; x += 2) {
+                uint16_t p = fb[sy * 320 + x] & 0x7fff, b = bg_pixel(f, x, y, tile_shift(k[ty], x >> 3, ty));
+                for (int c = 0; c < 3; c++) hist[c][b >> (5 * c) & 31][p >> (5 * c) & 31]++;
+            }
+        }
+    }
+    uint32_t total = 0, agree = 0;
+    for (int c = 0; c < 3; c++) {
+        int have[32], n = 0;
+        for (int v = 0; v < 32; v++) {
+            uint32_t best = 0, sum = 0;
+            int bi = v;
+            for (int w = 0; w < 32; w++) {
+                sum += hist[c][v][w];
+                if (hist[c][v][w] > best) { best = hist[c][v][w]; bi = w; }
+            }
+            total += sum;
+            for (int w = bi - 1; w <= bi + 1; w++) if (w >= 0 && w < 32) agree += hist[c][v][w];
+            if (sum >= 8) { lut[c][v] = (uint8_t)bi; have[n++] = v; }
+        }
+        if (n < 2) return false;
+        // values not seen: straight line between the nearest seen ones
+        bool seen[32] = {0};
+        for (int i = 0; i < n; i++) seen[have[i]] = true;
+        for (int v = 0; v < 32; v++) {
+            if (seen[v]) continue;
+            int lo = v, hi = v;
+            while (lo >= 0 && !seen[lo]) lo--;
+            while (hi < 32 && !seen[hi]) hi++;
+            if (lo < 0) lut[c][v] = lut[c][hi];
+            else if (hi > 31) lut[c][v] = lut[c][lo];
+            else lut[c][v] = (uint8_t)(lut[c][lo] + (lut[c][hi] - lut[c][lo]) * (v - lo) / (hi - lo));
+        }
+        // the table only ever brightens or darkens: keep it in order
+        for (int v = 1; v < 32; v++) if (lut[c][v] < lut[c][v - 1]) lut[c][v] = lut[c][v - 1];
+    }
+    return total && agree * 2 > total;   // half the picture at least
+}
+
+const uint32_t *hdbg_render(int *out_w, int *out_h)
+{
+    if (!cfg.hd_backgrounds || !game.bg_table || !game.bg_camera || !game.bg_camera_div) return NULL;
+    if (!stage_check() || !st.have_dir) return NULL;
+
+    const uint16_t *fb = video_base();
+    int stage = ram2[game.bg_stage];
+    uint16_t div;
+    memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
+    int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
+    if (cam > last) cam = last;
+    int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
+
+    // The screen shakes on a heavy hit: the whole picture moves up or down a
+    // few pixels, which the scroll variable doesn't say. Find the offset that
+    // matches best, around the camera position.
+    // First by exact matches; when few pixels match (the picture is
+    // recoloured: darkened, a red flash) by correlation of brightness.
+    {
+        int best_dy = 0, best_h = -1, total = 0;
+        for (int dy = -12; dy <= 12; dy++) {
+            int h = 0;
+            for (int d = -4; d <= 4; d += 4) {
+                int k = cam + d;
+                const uint16_t *f = k >= 0 && k <= last ? frame(k >> 3) : NULL;
+                if (!f) continue;
+                for (int y = 16; y < 224; y += 4) {
+                    int sy = y + vy + dy;
+                    if (sy < 0 || sy >= 240) continue;
+                    for (int x = 8; x < 312; x += 3) {
+                        uint16_t b = bg_pixel(f, x, y, tile_shift(k, x >> 3, y >> 3));
+                        if ((b & 31) + (b >> 5 & 31) + (b >> 10 & 31) < 6) continue;  // black stays black when recoloured
+                        total += dy == 0;
+                        h += (fb[sy * 320 + x] & 0x7fff) == b;
+                    }
+                }
+            }
+            if (h > best_h || (h == best_h && abs(dy) < abs(best_dy))) { best_h = h; best_dy = dy; }
+        }
+        if (best_h * 10 >= total) { vy += best_dy; goto shake_done; }   // a third of one position
+    }
+    {
+        static float pa[64 * 104], pb[64 * 104];
+        int best_dy = 0;
+        double best_c = -2;
+        for (int dy = -12; dy <= 12; dy++) {
+            double c = 0;
+            for (int d = -4; d <= 4; d += 4) {
+                int k = cam + d, n = 0;
+                const uint16_t *f = k >= 0 && k <= last ? frame(k >> 3) : NULL;
+                if (!f) continue;
+                for (int y = 16; y < 224; y += 4) {
+                    int sy = y + vy + dy;
+                    if (sy < 0 || sy >= 240) continue;
+                    for (int x = 8; x < 312; x += 3) {
+                        uint16_t p = fb[sy * 320 + x] & 0x7fff, q = bg_pixel(f, x, y, tile_shift(k, x >> 3, y >> 3));
+                        pa[n] = (float)((p & 31) + (p >> 5 & 31) + (p >> 10 & 31));
+                        pb[n] = (float)((q & 31) + (q >> 5 & 31) + (q >> 10 & 31));
+                        n++;
+                    }
+                }
+                if (n < 100) continue;
+                double ma = 0, mb = 0;
+                for (int i = 0; i < n; i++) { ma += pa[i]; mb += pb[i]; }
+                ma /= n; mb /= n;
+                double sab = 0, saa = 0, sbb = 0;
+                for (int i = 0; i < n; i++) {
+                    double u = pa[i] - ma, v = pb[i] - mb;
+                    sab += u * v; saa += u * u; sbb += v * v;
+                }
+                double r = saa > 0 && sbb > 0 ? sab / sqrt(saa * sbb) : 0;
+                if (r > c) c = r;
+            }
+            if (c > best_c + 1e-9 || (c > best_c - 1e-9 && abs(dy) < abs(best_dy))) { best_c = c; best_dy = dy; }
+        }
+        vy += best_dy;
+    }
+shake_done:;
+
+    // The game sometimes recolours the whole background (darkened during a
+    // finishing move, a red flash when a fighter is out of energy): then no
+    // pixel matches exactly. A per-channel table from the drawn colour to the
+    // shown one is learnt from the picture (the background is most of it),
+    // and the HD image goes through the same table.
+    uint8_t lut[3][32];
+    for (int c = 0; c < 3; c++)
+        for (int v = 0; v < 32; v++) lut[c][v] = (uint8_t)v;
+    int row_k[30], row_ok = search_rows(fb, cam, last, vy, NULL, row_k);
+    bool tinted = false, redraw = false;
+    if (row_ok < 20) {
+        int k0[30];
+        for (int ty = 0; ty < 30; ty++) k0[ty] = row_ok && row_k[ty] >= 0 ? row_k[ty] : cam;
+        if (!learn_lut(fb, k0, vy, lut)) return NULL;
+        row_ok = search_rows(fb, cam, last, vy, lut, row_k);
+        if (row_ok < 15) return NULL;
+        if (!learn_lut(fb, row_k, vy, lut)) return NULL;
+        // a table that hardly changes anything: the picture wasn't recoloured,
+        // the game was half way through redrawing it (two camera positions)
+        int dev = 0;
+        for (int c = 0; c < 3; c++)
+            for (int v = 4; v < 28; v++) {
+                int e = lut[c][v] - v;
+                if (e < 0) e = -e;
+                if (e > dev) dev = e;
+            }
+        if (dev < 3) {
+            redraw = true;
+            for (int c = 0; c < 3; c++)
+                for (int v = 0; v < 32; v++) lut[c][v] = (uint8_t)v;
+        } else
+            tinted = true;
+    }
     if (!row_ok || !st.hd_w) return NULL;
 
-    int W = st.hd_w, H = st.hd_h, S = W / 320;
+    // 8-bit HD channel -> shown 8-bit channel, through the table
+    static uint8_t map[3][256];
+    if (tinted)
+        for (int c = 0; c < 3; c++)
+            for (int v = 0; v < 256; v++) {
+                int a = v * 31, i = a / 255, f = a % 255, j = i < 31 ? i + 1 : 31;
+                int o = (lut[c][i] * (255 - f) + lut[c][j] * f) * 255 / (31 * 255);
+                map[c][v] = (uint8_t)(o > 255 ? 255 : o);
+            }
+
+    int W, H, S;
+    // One camera position for the whole HD picture. Half way through a
+    // redraw the game shows rows (or parts of rows) from the old position
+    // and the new one; the HD picture doesn't copy that tear: it shows the
+    // position nearest the camera among those drawn on a few rows.
+    int kd = -1;
+    for (int ty = 0; ty < 30; ty++) {
+        int k = row_k[ty], n = 0;
+        if (k < 0 || !hd_frame(k >> 3)) continue;
+        for (int t = 0; t < 30; t++) n += row_k[t] == k;
+        if (n < 3) continue;
+        if (kd < 0 || abs(k - cam) < abs(kd - cam)) kd = k;
+    }
+    if (kd < 0) return NULL;
+    W = st.hd_w; H = st.hd_h; S = W / 320;
     static uint32_t *out;
     static size_t out_size;
     if (out_size < (size_t)W * H) {
@@ -249,22 +444,131 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
         out_size = out ? (size_t)W * H : 0;
         if (!out) return NULL;
     }
+    // Each tile's own position: while the camera moves fast the game draws
+    // parts of a row from different positions. The row's position unless
+    // another one near the camera matches the tile clearly better.
+    static int tile_k[30][40], tile_k2[30][40];
+    for (int ty = 0; ty < 30; ty++)
+        for (int tx = 0; tx < 40; tx++) {
+            int bestk = row_k[ty], besth = -1, k2 = -1, h2 = -1;
+            for (int d = -1; d <= 2 * SEARCH; d++) {
+                int k = d < 0 ? row_k[ty] : cam + (d & 1 ? (d + 1) / 2 : -d / 2);
+                if (k < 0 || k > last || (d >= 0 && k == row_k[ty])) continue;
+                const uint16_t *f = frame(k >> 3);
+                if (!f || !hd_frame(k >> 3)) continue;
+                int s = tile_shift(k, tx, ty), h = 0;
+                for (int y = ty * 8; y < ty * 8 + 8; y++) {
+                    int sy = y + vy;
+                    if (sy < 0 || sy >= 240) continue;
+                    for (int x = tx * 8; x < tx * 8 + 8; x++)
+                        h += matches(fb[sy * 320 + x] & 0x7fff, bg_pixel(f, x, y, s), tinted ? lut : NULL);
+                }
+                if (d < 0) h += 4;                   // the row's position wins ties
+                if (h > besth) { k2 = bestk; h2 = besth; besth = h; bestk = k; }
+                else if (h > h2) { h2 = h; k2 = k; }
+            }
+            tile_k[ty][tx] = besth >= 8 ? bestk : row_k[ty];
+            // a second position, for tiles the game was half way through redrawing
+            tile_k2[ty][tx] = h2 >= 8 && k2 != tile_k[ty][tx] ? k2 : -1;
+        }
+
+    // Which pixels are background: the drawn colour (through the table),
+    // nearly. Then lone pixels follow their neighbours: a stray miss inside
+    // the background (the game drew it a little off) shows the HD image, a
+    // stray hit inside a fighter doesn't.
+    static uint8_t near[240][320], bgm[240][320];
+    static uint16_t pred[240][320];
     for (int sy = 0; sy < 240; sy++) {
         int y = sy - vy, ty = y >> 3;
-        int k = y >= 0 && y < 240 ? row_k[ty] : -1;
-        const uint16_t *f = k >= 0 ? frame(k >> 3) : NULL;
-        const uint32_t *hd = k >= 0 ? hd_frame(k >> 3) : NULL;
         for (int x = 0; x < 320; x++) {
+            near[sy][x] = 0; pred[sy][x] = 0xffff;
+            for (int alt = 0; alt < 2; alt++) {
+            int k = y >= 0 && y < 240 ? (alt ? tile_k2 : tile_k)[ty][x >> 3] : -1;
+            const uint16_t *f = k >= 0 ? frame(k >> 3) : NULL;
+            const uint32_t *hd = k >= 0 ? hd_frame(k >> 3) : NULL;
+            if (!f || !hd) continue;
+            uint16_t p = fb[sy * 320 + x] & 0x7fff;
+            int s = tile_shift(k, x >> 3, ty), best = 99;
+            for (int d = -1; d <= 1 && best; d++) {
+                uint16_t b = bg_pixel(f, x, y, s + 2 * d);
+                int m = 0;
+                for (int c = 0; c < 3; c++) {
+                    int e = (p >> (5 * c) & 31) - lut[c][b >> (5 * c) & 31];
+                    e = e < 0 ? -e : e;
+                    if (e > m) m = e;
+                }
+                if (d == 0 && !tinted && p == b) m = 0;
+                else if (d == 0 && !tinted && m == 0) m = 1;   // only through the table
+                if (d && m < 2) m = 2;                         // a pixel off: nearly
+                if (m < best) best = m;
+            }
+            int q = best == 0 ? 3 : best <= (tinted ? 2 : 0) ? 3 : best <= (tinted ? 3 : 2) ? 2 : best <= (tinted ? 5 : 4) ? 1 : 0;
+            if (q > near[sy][x] || pred[sy][x] == 0xffff) {
+                uint16_t b = bg_pixel(f, x, y, s);
+                near[sy][x] = (uint8_t)q;
+                pred[sy][x] = (uint16_t)(lut[0][b & 31] | lut[1][b >> 5 & 31] << 5 | lut[2][b >> 10 & 31] << 10);
+            }
+            }
+        }
+    }
+    for (int sy = 0; sy < 240; sy++)
+        for (int x = 0; x < 320; x++) {
+            int n = 0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++) {
+                    int yy = sy + j, xx = x + i;
+                    if ((i || j) && yy >= 0 && yy < 240 && xx >= 0 && xx < 320) n += near[yy][xx] == 3;
+                }
+            int q = near[sy][x];
+            bgm[sy][x] = q == 3 ? n >= 2 : (q == 2 && n >= 5) || (q == 1 && n >= 7);
+        }
+    // half way through a redraw the old position's blocks match nothing:
+    // inside the background they follow their wider neighbourhood
+    if (redraw) {
+        static uint8_t m2[240][320];
+        for (int sy = 0; sy < 240; sy++)
+            for (int x = 0; x < 320; x++) {
+                m2[sy][x] = bgm[sy][x];
+                if (bgm[sy][x]) continue;
+                int n = 0, t = 0;
+                for (int j = -2; j <= 2; j++)
+                    for (int i = -2; i <= 2; i++) {
+                        int yy = sy + j, xx = x + i;
+                        if ((i || j) && yy >= 0 && yy < 240 && xx >= 0 && xx < 320) { t++; n += bgm[yy][xx]; }
+                    }
+                m2[sy][x] = n * 5 >= t * 4;
+            }
+        memcpy(bgm, m2, sizeof m2);
+    }
+    static int tile_bg[30][40];
+    memset(tile_bg, 0, sizeof tile_bg);
+    for (int sy = 0; sy < 240; sy++) {
+        int y = sy - vy;
+        if (y < 0 || y >= 240) continue;
+        for (int x = 0; x < 320; x++) tile_bg[y >> 3][x >> 3] += bgm[sy][x];
+    }
+    for (int sy = 0; sy < 240; sy++) {
+        int y = sy - vy, ty = y >> 3;
+        for (int x = 0; x < 320; x++) {
+            // the HD image of the row's position: one clean picture even where the
+            // game's own picture still mixes two positions
+            int k = y >= 0 && y < 240 && (row_k[ty] >= 0 || tile_k[ty][x >> 3] >= 0) ? kd : -1;
+            const uint16_t *f = k >= 0 ? frame(k >> 3) : NULL;
+            const uint32_t *hd = k >= 0 ? hd_frame(k >> 3) : NULL;
             uint16_t p = fb[sy * 320 + x] & 0x7fff;
             int s = f && hd ? tile_shift(k, x >> 3, ty) : 0;
             uint32_t *o = &out[(size_t)sy * S * W + x * S];
-            if (f && hd && p == bg_pixel(f, x, y, s)) {
+            // the board leaves the last 7 columns black: the HD picture covers them
+            if (f && hd && (bgm[sy][x] || (x >= 313 && p == 0))) {
                 int hx = x * S + floor_div(s * S, 2);
                 for (int j = 0; j < S; j++) {
                     const uint32_t *row = &hd[(size_t)(y * S + j) * W];
                     for (int i = 0; i < S; i++) {
                         int cx = hx + i;
-                        o[(size_t)j * W + i] = row[cx < 0 ? 0 : cx >= W ? W - 1 : cx];
+                        uint32_t c = row[cx < 0 ? 0 : cx >= W ? W - 1 : cx];
+                        if (tinted)
+                            c = (uint32_t)map[0][c >> 16 & 255] << 16 | (uint32_t)map[1][c >> 8 & 255] << 8 | map[2][c & 255];
+                        o[(size_t)j * W + i] = c;
                     }
                 }
             } else {
