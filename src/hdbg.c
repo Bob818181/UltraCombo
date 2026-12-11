@@ -21,6 +21,7 @@
 #include "machine.h"
 #include "mem.h"
 #include "third_party/stb_image.h"
+#include <SDL2/SDL.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,9 @@
 
 #define FRAME_PX (320 * 240)
 #define MAX_FRAMES 256
-#define HD_CACHE 8
+#define HD_CACHE 12            // decoded HD images kept (a 2880x2160 one is 25 MB)
+#define WINDOW 7               // positions loaded in advance around the camera
+#define WORKERS 3              // threads decoding them, at most
 #define SEARCH 24              // eighths of a frame either side of the camera
 
 static uint32_t rd32(uint32_t off)
@@ -62,17 +65,32 @@ static struct {
     uint16_t *dec[MAX_FRAMES];  // camera positions as the game builds them, decoded on use
     int hd_w, hd_h;
     uint8_t missing[MAX_FRAMES];
-    struct { int n; uint32_t *px; unsigned used; } hd[HD_CACHE];
-    unsigned tick;
+    // Decoded HD images. A PNG takes long to decode (~25 ms at 1280x960,
+    // ~100 ms at 2880x2160, longer than a frame), so a thread decodes the
+    // positions around the camera before they are shown. Slots, missing[],
+    // hd_w/hd_h, want and gen are shared with it, under lock.
+    struct { int n; uint32_t *px; unsigned used; bool loading; } hd[HD_CACHE];
+    unsigned tick;              // hdbg_render calls; a slot used in this one is never freed
+    SDL_mutex *lock;
+    SDL_cond *wake, *done;
+    int want, move;             // camera position (frame) to load around (-1: none), and which way it last moved
+    unsigned gen;               // changes with the stage: a load from before is thrown away
 } st;
 
 static void stage_reset(void)
 {
     for (int i = 0; i < MAX_FRAMES; i++) { free(st.dec[i]); st.dec[i] = NULL; }
-    for (int i = 0; i < HD_CACHE; i++) { free(st.hd[i].px); st.hd[i].px = NULL; }
+    if (st.lock) SDL_LockMutex(st.lock);
+    for (int i = 0; i < HD_CACHE; i++) {
+        free(st.hd[i].px);
+        st.hd[i].px = NULL; st.hd[i].n = -1; st.hd[i].loading = false;
+    }
     memset(st.missing, 0, sizeof st.missing);
-    st.ready = st.have_dir = false;
     st.hd_w = st.hd_h = 0;
+    st.want = -1; st.move = 0;
+    st.gen++;
+    if (st.lock) { SDL_CondBroadcast(st.done); SDL_UnlockMutex(st.lock); }
+    st.ready = st.have_dir = false;
 }
 
 static uint32_t fnv(uint32_t h, const uint8_t *p, size_t n)
@@ -167,34 +185,174 @@ static uint16_t bg_pixel(const uint16_t *f, int x, int y, int s)
     return (uint16_t)a;
 }
 
-static const uint32_t *hd_frame(int n)
+// Decode f<n>.png of dir; NULL if it is missing or its size doesn't fit
+// (*w, *h: its size, 0 when missing).
+static uint32_t *hd_decode(const char *dir, int n, int *w, int *h)
 {
-    if (n < 0 || n >= st.frames || st.missing[n]) return NULL;
-    st.tick++;
-    int slot = 0;
-    for (int i = 0; i < HD_CACHE; i++) {
-        if (st.hd[i].px && st.hd[i].n == n) { st.hd[i].used = st.tick; return st.hd[i].px; }
-        if (!st.hd[i].px || st.hd[i].used < st.hd[slot].used) slot = i;
-    }
     char path[4300];
-    snprintf(path, sizeof path, "%sf%03d.png", st.dir, n);
-    int w, h, c;
-    uint8_t *img = stbi_load(path, &w, &h, &c, 3);
-    if (!img || w % 320 || w * 3 != h * 4 || (st.hd_w && (w != st.hd_w || h != st.hd_h))) {
-        if (img) fprintf(stderr, "hd backgrounds: %s: %dx%d, need a multiple of 320x240 like the others\n", path, w, h);
-        stbi_image_free(img);
+    snprintf(path, sizeof path, "%sf%03d.png", dir, n);
+    int c;
+    *w = *h = 0;
+    uint8_t *img = stbi_load(path, w, h, &c, 3);
+    if (!img) { *w = *h = 0; return NULL; }
+    uint32_t *px = NULL;
+    if (*w % 320 == 0 && *w * 3 == *h * 4 && (px = malloc((size_t)*w * *h * 4)))
+        for (size_t i = 0; i < (size_t)*w * *h; i++)
+            px[i] = (uint32_t)img[i * 3] << 16 | img[i * 3 + 1] << 8 | img[i * 3 + 2];
+    stbi_image_free(img);
+    return px;
+}
+
+// The positions to have ready, most urgent first: the camera's, then
+// mostly those it is moving towards.
+static int hd_window(int k[WINDOW])
+{
+    static const int ahead[WINDOW] = { 0, 1, 2, -1, 3, 4, -2 };
+    int d = st.move ? st.move : 1, m = 0;
+    for (int i = 0; i < WINDOW && st.want >= 0; i++) {
+        int n = st.want + ahead[i] * d;
+        if (!st.move && i) n = st.want + (i & 1 ? (i + 1) / 2 : -i / 2);   // not moving: both sides alike
+        if (n >= 0 && n < st.frames) k[m++] = n;
+    }
+    return m;
+}
+
+static bool hd_in_window(int n)
+{
+    int k[WINDOW], m = hd_window(k);
+    for (int i = 0; i < m; i++)
+        if (k[i] == n) return true;
+    return false;
+}
+
+static int hd_find(int n)
+{
+    for (int i = 0; i < HD_CACHE; i++)
+        if (st.hd[i].n == n && (st.hd[i].px || st.hd[i].loading)) return i;
+    return -1;
+}
+
+// A slot to put a new image in: an empty one, else the least recently used
+// one, preferring those outside the camera's window. Never one being loaded
+// or used in this render. -1 if none can go. Under lock.
+static int hd_victim(void)
+{
+    int best = -1;
+    for (int i = 0; i < HD_CACHE; i++) {
+        if (st.hd[i].loading) continue;
+        if (!st.hd[i].px) return i;
+        if (st.hd[i].used == st.tick) continue;
+        bool near = hd_in_window(st.hd[i].n);
+        bool bnear = best >= 0 && hd_in_window(st.hd[best].n);
+        if (best < 0 || (bnear && !near) || (near == bnear && st.hd[i].used < st.hd[best].used)) best = i;
+    }
+    return best;
+}
+
+// Put a decoded image in slot i (marked loading for n), or record that n is
+// missing. Under lock. Frees what doesn't fit.
+static void hd_store(int i, int n, uint32_t *px, int w, int h)
+{
+    st.hd[i].loading = false;
+    if (px && st.hd_w && (w != st.hd_w || h != st.hd_h)) { free(px); px = NULL; }
+    if (!px) {
+        if (w) fprintf(stderr, "hd backgrounds: f%03d.png: %dx%d, need a multiple of 320x240 like the others\n", n, w, h);
         st.missing[n] = 1;
-        return NULL;
+        st.hd[i].n = -1;
+        return;
     }
     st.hd_w = w; st.hd_h = h;
-    uint32_t *px = malloc((size_t)w * h * 4);
-    if (px) for (size_t i = 0; i < (size_t)w * h; i++)
-        px[i] = (uint32_t)img[i * 3] << 16 | img[i * 3 + 1] << 8 | img[i * 3 + 2];
-    stbi_image_free(img);
-    if (!px) return NULL;
-    free(st.hd[slot].px);
-    st.hd[slot].px = px; st.hd[slot].n = n; st.hd[slot].used = st.tick;
-    return px;
+    st.hd[i].px = px; st.hd[i].n = n; st.hd[i].used = 0;
+}
+
+static int hd_worker(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(st.lock);
+    for (;;) {
+        int n = -1, k[WINDOW], m = st.have_dir ? hd_window(k) : 0;
+        for (int j = 0; j < m && n < 0; j++)
+            if (!st.missing[k[j]] && hd_find(k[j]) < 0) n = k[j];
+        int i = n >= 0 ? hd_victim() : -1;
+        // a slot outside the window can go; one in it only for a more urgent position
+        if (i >= 0 && st.hd[i].px && hd_in_window(st.hd[i].n)) {
+            int pi = -1, pn = -1;
+            for (int j = 0; j < m; j++) { if (k[j] == st.hd[i].n) pi = j; if (k[j] == n) pn = j; }
+            if (pn > pi) i = -1;
+        }
+        if (i < 0) { SDL_CondWait(st.wake, st.lock); continue; }
+        uint32_t *old = st.hd[i].px;
+        st.hd[i].px = NULL; st.hd[i].n = n; st.hd[i].loading = true;
+        unsigned gen = st.gen;
+        char dir[sizeof st.dir];
+        memcpy(dir, st.dir, sizeof dir);
+        SDL_UnlockMutex(st.lock);
+        free(old);
+        int w, h;
+        uint32_t *px = hd_decode(dir, n, &w, &h);
+        SDL_LockMutex(st.lock);
+        if (gen != st.gen) free(px);                 // the stage changed meanwhile
+        else hd_store(i, n, px, w, h);
+        SDL_CondBroadcast(st.done);
+        SDL_CondBroadcast(st.wake);          // a slot may have freed up for another thread
+    }
+    return 0;
+}
+
+// The HD image of camera position n, decoding it now if the thread hasn't.
+static const uint32_t *hd_frame(int n)
+{
+    if (n < 0 || n >= st.frames) return NULL;
+    SDL_LockMutex(st.lock);
+    const uint32_t *r = NULL;
+    for (;;) {
+        if (st.missing[n]) break;
+        int i = hd_find(n);
+        if (i >= 0 && st.hd[i].loading) { SDL_CondWait(st.done, st.lock); continue; }   // nearly ready
+        if (i >= 0) { st.hd[i].used = st.tick; r = st.hd[i].px; break; }
+        i = hd_victim();
+        if (i < 0) break;
+        uint32_t *old = st.hd[i].px;
+        st.hd[i].px = NULL; st.hd[i].n = n; st.hd[i].loading = true;
+        SDL_UnlockMutex(st.lock);
+        free(old);
+        int w, h;
+        uint32_t *px = hd_decode(st.dir, n, &w, &h);
+        SDL_LockMutex(st.lock);
+        hd_store(i, n, px, w, h);
+        SDL_CondBroadcast(st.done);
+    }
+    SDL_UnlockMutex(st.lock);
+    return r;
+}
+
+// Start the loading thread once, and tell it where the camera is.
+static void hd_prefetch(int n)
+{
+    if (!st.lock) {
+        st.lock = SDL_CreateMutex();
+        st.wake = SDL_CreateCond();
+        st.done = SDL_CreateCond();
+        for (int i = 0; i < HD_CACHE; i++) st.hd[i].n = -1;
+        st.want = -1;
+        if (!st.lock || !st.wake || !st.done) { fprintf(stderr, "hd backgrounds: %s\n", SDL_GetError()); exit(1); }
+        int n = SDL_GetCPUCount() - 1;
+        if (n > WORKERS) n = WORKERS;
+        if (n < 1) n = 1;
+        for (int i = 0; i < n; i++) {
+            SDL_Thread *t = SDL_CreateThread(hd_worker, "hd backgrounds", NULL);
+            if (t) SDL_DetachThread(t);
+            else if (!i) fprintf(stderr, "hd backgrounds: no loading thread (%s), loading as shown\n", SDL_GetError());
+        }
+    }
+    SDL_LockMutex(st.lock);
+    st.tick++;
+    if (st.want != n) {
+        if (st.want >= 0) st.move = n > st.want ? 1 : -1;
+        st.want = n;
+        SDL_CondBroadcast(st.wake);
+    }
+    SDL_UnlockMutex(st.lock);
 }
 
 static uint32_t rgb(uint16_t p)
@@ -308,6 +466,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
     int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
     if (cam > last) cam = last;
+    hd_prefetch((cam + 4) >> 3);
     int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
 
     // The screen shakes on a heavy hit: the whole picture moves up or down a
