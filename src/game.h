@@ -71,6 +71,12 @@ typedef struct {
     // the stage number (byte) indexing a table of 16-bit divisors that turn it
     // into eighths of a frame; the background's vertical offset in lines (signed byte).
     uint32_t bg_table, bg_camera, bg_stage, bg_camera_div, bg_vscroll;
+    // A layered stage (hdlayer.c: KI1's canyon): its stage number (bg_stage), the
+    // pointer to its layout, its table of data pointers, the camera (16-bit),
+    // the sky's frame (16-bit) and half step (byte), the bridge's objects (12
+    // bytes each) and the haze's (56 bytes each).
+    int ly_stage;
+    uint32_t ly_layout, ly_table, ly_camera, ly_sky, ly_sky_step, ly_logs, ly_haze;
 
     // Operator adjustments on the disk: adj_len bytes at adj_data, the first
     // set once they were edited, with the game's checksum of them at adj_sum.

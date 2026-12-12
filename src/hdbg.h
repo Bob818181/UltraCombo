@@ -13,3 +13,7 @@
 // HD background for what is on screen (use the normal picture then).
 // *w, *h: its size.
 const uint32_t *hdbg_render(int *w, int *h);
+
+// Runs fn(y0, y1) over rows 0..n split between this thread and a few
+// helpers (shared with hdlayer.c).
+void hd_par_rows(void (*fn)(int, int), int n);

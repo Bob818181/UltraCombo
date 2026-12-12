@@ -1,6 +1,7 @@
 // I/O space. The two games' boards put the same ports at different
 // addresses (game.h).
 #include "mem.h"
+#include "hdlayer.h"
 #include "cpu.h"
 #include "game.h"
 #include "ide.h"
@@ -26,7 +27,7 @@ static const uint16_t *selected_buffer(void)
 static uint16_t shown[320 * 240];
 static bool shown_valid;
 
-void video_vblank(void) { memcpy(shown, selected_buffer(), sizeof shown); shown_valid = true; }
+void video_vblank(void) { memcpy(shown, selected_buffer(), sizeof shown); shown_valid = true; hdlayer_vblank(); }
 void video_invalidate(void) { shown_valid = false; }
 
 const uint16_t *video_base(void)

@@ -517,7 +517,6 @@ static void search_part(int ty0, int ty1)
     }
 }
 
-static void par_rows(void (*fn)(int, int), int n);
 
 // The camera position of each row of tiles: the one that matches the most
 // pixels. Returns how many rows have an HD image.
@@ -530,7 +529,7 @@ static int search_rows(const uint16_t *fb, int cam, int last, int vy, uint8_t lu
         hd_frame(k >> 3);
         shift_tab(k >> 3);
     }
-    par_rows(search_part, 30);
+    hd_par_rows(search_part, 30);
     int row_ok = 0;
     for (int ty = 0; ty < 30; ty++)
         if (row_k[ty] >= 0 && hd_frame(row_k[ty] >> 3)) row_ok++;
@@ -680,7 +679,7 @@ static int pool_thread(void *arg)
     return 0;
 }
 
-static void par_rows(void (*fn)(int, int), int n)
+void hd_par_rows(void (*fn)(int, int), int n)
 {
     static bool started;
     if (!started) {
@@ -974,7 +973,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     // another one near the camera matches the tile clearly better.
     if (tinted) lut_prepare(lut);
     wk.fb = fb; wk.cam = cam; wk.last = last; wk.vy = vy; wk.lut = tinted ? lut : NULL; wk.tinted = tinted; wk.row_k = row_k;
-    par_rows(tiles_part, 30);
+    hd_par_rows(tiles_part, 30);
     // Which pixels are background: the drawn colour (through the table),
     // nearly. Then lone pixels follow their neighbours: a stray miss inside
     // the background (the game drew it a little off) shows the HD image, a
@@ -982,7 +981,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     uint8_t (*near)[320] = wk.near;
     uint8_t (*bgm)[320] = cmp.bgm;
     wk.lut = lut;                            // the table (identity when not tinted)
-    par_rows(near_part, 240);
+    hd_par_rows(near_part, 240);
     for (int sy = 0; sy < 240; sy++)
         for (int x = 0; x < 320; x++) {
             int n = 0;
@@ -1019,7 +1018,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     memcpy(cmp.row_k, row_k, sizeof row_k);
     memcpy(cmp.tile_k, wk.tile_k, sizeof cmp.tile_k);
     shift_tab(kd >> 3);                      // looked up here, not by the helpers at once
-    par_rows(compose_rows, 240);
+    hd_par_rows(compose_rows, 240);
     *out_w = W; *out_h = H;
     return out;
 }

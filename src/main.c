@@ -2,6 +2,7 @@
 #include "config.h"
 #include "cpu.h"
 #include "hdbg.h"
+#include "hdlayer.h"
 #include "ide.h"
 #include "machine.h"
 #include "mem.h"
@@ -350,6 +351,7 @@ static void save_ppm(const char *path)
     static uint32_t px[320 * 240];
     int w = 320, h = 240;
     const uint32_t *p = hdbg_render(&w, &h);       // the HD picture when there is one
+    if (!p) p = hdlayer_render(&w, &h);
     if (!p) { to_rgb(px); p = px; w = 320; h = 240; }
     FILE *f = fopen(path, "wb");
     if (!f) return;

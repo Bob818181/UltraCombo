@@ -43,6 +43,7 @@ The game's ROMs, disk image and code are copyrighted. This repo is public.
 | Rollback netplay | `net.c/h`, `netplay.c/h` |
 | Window, menu, pacing, input | `frontend.c`, `osd.c/h`, `config.c/h`, `training.c/h` |
 | Video, OpenGL, libretro shader presets | `video.c/h`, `shaders.c/h`, `gl_funcs.h` |
+| The player's HD stage backgrounds: stages drawn from whole frames; layered ones (KI1's canyon), redrawn from RAM | `hdbg.c/h`, `hdlayer.c/h` |
 | Game-setting tweaks, e.g. CPU difficulty | `adjust.c/h` |
 | Icon (drawn in code) and PNG writer | `icon.c/h`, `png.c/h`, `ki2.rc` |
 | Program entry, CLI, `data_dir()`/`base_dir()`/`find_data()` | `main.c` |
@@ -238,7 +239,7 @@ Headless switches: see `usage()` in `main.c` (`--headless`, `--script`,
 `--save-at`, `--load`, `--rewind-test`, `--runahead`, `--net-host`/`--net-join`/`--net-sim`).
 Debug environment variables, all read with `getenv` in `src/` (grep them
 for details): `KI2_LOG_EXC`, `KI2_LOG_IDE` and `KI2_LOG_SOUND` (logging; also the share of DSP cycles that ran translated, at exit),
-`KI2_DUMP_AT` (RAM snapshot at a frame), `KI2_WAV` (record audio, output is
+`KI2_DUMP_AT` (RAM snapshot at a frame), `KI2_LOG_HD` (hdlayer.c's matching and timing per frame), `KI2_WAV` (record audio, output is
 game-derived), `KI2_CONSOLE` (Windows: log to the console instead of
 `ki2.log`). `KI2_DUMP_AT` also takes a list (`F1,F2,...` → `ram2_<F>.bin`),
 `KI2_TRAINING=N` applies training mode headless from frame N,

@@ -41,6 +41,9 @@ const game_t game_ki1 = {
     // read from the code that draws the background (v1.5d)
     .bg_table = 0x5b1000, .bg_camera = 0x861c0, .bg_stage = 0x86238, .bg_camera_div = 0xe424,
     .bg_vscroll = 0x884eb,
+    // read from the code that draws Thunder's canyon (v1.5d)
+    .ly_stage = 5, .ly_layout = 0x34f3c, .ly_table = 0x600000, .ly_camera = 0x88982,
+    .ly_sky = 0x87b18, .ly_sky_step = 0x34f46, .ly_logs = 0x8898c, .ly_haze = 0x352f4,
 
     // found by changing the difficulty in the game's operator menu (both versions)
     .adj_data = 0x1a00, .adj_len = 512, .adj_difficulty = 0x1a18,
