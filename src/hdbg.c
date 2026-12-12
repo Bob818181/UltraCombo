@@ -30,7 +30,7 @@
 #define FRAME_PX (320 * 240)
 #define MAX_FRAMES 256
 #define HD_CACHE 12            // decoded HD images kept (a 2880x2160 one is 25 MB)
-#define WINDOW 9               // positions loaded in advance around the camera
+#define WINDOW 10              // positions loaded in advance around the camera
 #define WORKERS 3              // threads decoding them, at most
 #define SEARCH 24              // eighths of a frame either side of the camera
 
@@ -59,6 +59,7 @@ static struct {
     int stable;                 // frames it has stayed the same
     uint32_t key;               // hash of the first key frame: names the folder
     bool ready, have_dir;
+    bool broken;                // no lock for the loading threads: HD off
     char dir[4200];
     uint32_t keys, scroll;      // ram2 offsets
     int frames;
@@ -89,8 +90,8 @@ static void stage_reset(void)
     st.hd_w = st.hd_h = 0;
     st.want = -1; st.move = 0;
     st.gen++;
-    if (st.lock) { SDL_CondBroadcast(st.done); SDL_UnlockMutex(st.lock); }
     st.ready = st.have_dir = false;
+    if (st.lock) { SDL_CondBroadcast(st.done); SDL_UnlockMutex(st.lock); }
 }
 
 static uint32_t fnv(uint32_t h, const uint8_t *p, size_t n)
@@ -113,18 +114,28 @@ static bool stage_check(void)
 
     int frames = (int)rd32be(scroll + 8) + 1;
     if (frames < 1 || frames > MAX_FRAMES) return false;
-    st.keys = keys; st.scroll = scroll; st.frames = frames;
-    st.key = fnv(2166136261u, &ram2[keys], FRAME_PX * 2);
-    snprintf(st.dir, sizeof st.dir, "%shd-backgrounds/%08x/", data_dir(), st.key);
-    char path[4300];
-    snprintf(path, sizeof path, "%sf000.png", st.dir);
+    uint32_t key = fnv(2166136261u, &ram2[keys], FRAME_PX * 2);
+    char dir[sizeof st.dir], path[4300];
+    snprintf(dir, sizeof dir, "%shd-backgrounds/%08x/", data_dir(), key);
+    snprintf(path, sizeof path, "%sf000.png", dir);
     FILE *f = fopen(path, "rb");
     if (f) fclose(f);
+    // the loading threads read frames, dir and have_dir: change them under lock
+    if (st.lock) SDL_LockMutex(st.lock);
+    st.keys = keys; st.scroll = scroll; st.frames = frames; st.key = key;
+    memcpy(st.dir, dir, sizeof st.dir);
     st.have_dir = f != NULL;
+    if (st.lock) SDL_UnlockMutex(st.lock);
     st.ready = true;
     fprintf(stderr, "hd backgrounds: stage %08x, %d camera positions, %s\n", st.key, frames,
             st.have_dir ? "images found" : "no images (folder hd-backgrounds/<stage>/)");
     return true;
+}
+
+// Camera position n as decoded so far (never decodes: safe on the helper threads).
+static const uint16_t *frame_ready(int n)
+{
+    return n >= 0 && n < st.frames ? st.dec[n] : NULL;
 }
 
 // Camera position n as the game builds it.
@@ -282,7 +293,9 @@ static uint32_t *hd_decode(const char *dir, int n, int *w, int *h)
 // mostly those it is moving towards.
 static int hd_window(int k[WINDOW])
 {
-    static const int ahead[WINDOW] = { 0, 1, -1, 2, -2, 3, -3, 4, 5 };   // matching looks 3 either side
+    // matching looks up to 4 either side (cam +-SEARCH eighths, from the
+    // rounded position); one more ahead in the direction of travel
+    static const int ahead[WINDOW] = { 0, 1, -1, 2, -2, 3, -3, 4, -4, 5 };
     int d = st.move ? st.move : 1, m = 0;
     for (int i = 0; i < WINDOW && st.want >= 0; i++) {
         int n = st.want + ahead[i] * d;
@@ -378,13 +391,20 @@ static int hd_worker(void *arg)
 static const uint32_t *hd_frame_load(int n);
 
 // hd_frame, asked once a render per position (the image stays while it is in use)
+static const uint32_t *hd_got[MAX_FRAMES];
+static unsigned hd_when[MAX_FRAMES];
+
 static const uint32_t *hd_frame(int n)
 {
-    static const uint32_t *got[MAX_FRAMES];
-    static unsigned when[MAX_FRAMES];
     if (n < 0 || n >= st.frames) return NULL;
-    if (when[n] != st.tick + 1) { got[n] = hd_frame_load(n); when[n] = st.tick + 1; }
-    return got[n];
+    if (hd_when[n] != st.tick + 1) { hd_got[n] = hd_frame_load(n); hd_when[n] = st.tick + 1; }
+    return hd_got[n];
+}
+
+// hd_frame if already asked in this render, else NULL (safe on the helper threads).
+static const uint32_t *hd_frame_ready(int n)
+{
+    return n >= 0 && n < st.frames && hd_when[n] == st.tick + 1 ? hd_got[n] : NULL;
 }
 
 static const uint32_t *hd_frame_load(int n)
@@ -412,16 +432,26 @@ static const uint32_t *hd_frame_load(int n)
     return r;
 }
 
-// Start the loading thread once, and tell it where the camera is.
-static void hd_prefetch(int n)
+// Start the loading threads once, and tell them where the camera is.
+// False if they can't be (HD backgrounds stay off).
+static bool hd_prefetch(int n)
 {
+    if (st.broken) return false;
     if (!st.lock) {
         st.lock = SDL_CreateMutex();
         st.wake = SDL_CreateCond();
         st.done = SDL_CreateCond();
         for (int i = 0; i < HD_CACHE; i++) st.hd[i].n = -1;
         st.want = -1;
-        if (!st.lock || !st.wake || !st.done) { fprintf(stderr, "hd backgrounds: %s\n", SDL_GetError()); exit(1); }
+        if (!st.lock || !st.wake || !st.done) {
+            fprintf(stderr, "hd backgrounds: off (%s)\n", SDL_GetError());
+            if (st.lock) SDL_DestroyMutex(st.lock);
+            if (st.wake) SDL_DestroyCond(st.wake);
+            if (st.done) SDL_DestroyCond(st.done);
+            st.lock = NULL; st.wake = st.done = NULL;
+            st.broken = true;
+            return false;
+        }
         int n = SDL_GetCPUCount() - 1;
         if (n > WORKERS) n = WORKERS;
         if (n < 1) n = 1;
@@ -439,6 +469,7 @@ static void hd_prefetch(int n)
         SDL_CondBroadcast(st.wake);
     }
     SDL_UnlockMutex(st.lock);
+    return true;
 }
 
 static uint32_t rgb(uint16_t p)
@@ -449,7 +480,8 @@ static uint32_t rgb(uint16_t p)
 
 // What the matching passes split between threads work from (set by
 // hdbg_render). Everything they look up (frames, HD images, scroll tables)
-// is looked up beforehand by warm(), so the threads only read.
+// is looked up beforehand in search_rows, so the threads only read
+// (frame_ready, hd_frame_ready).
 static struct {
     const uint16_t *fb;
     int cam, last, vy;
@@ -466,7 +498,7 @@ static void search_part(int ty0, int ty1)
         int best = -1, best_hits = 320 * 8 / 4;  // a quarter at least: fighters cover the rest
         for (int d = 0; d <= 2 * SEARCH; d++) {
             int k = wk.cam + (d & 1 ? (d + 1) / 2 : -d / 2);
-            const uint16_t *f = k >= 0 && k <= wk.last ? frame(k >> 3) : NULL;
+            const uint16_t *f = k >= 0 && k <= wk.last ? frame_ready(k >> 3) : NULL;
             if (!f) continue;
             int hits = 0;
             for (int tx = 0; tx < 40; tx++) {
@@ -679,8 +711,8 @@ static void tiles_part(int ty0, int ty1)
             for (int d = -1; d <= 2 * SEARCH; d++) {
                 int k = d < 0 ? rk : wk.cam + (d & 1 ? (d + 1) / 2 : -d / 2);
                 if (k < 0 || k > wk.last || (d >= 0 && k == rk)) continue;
-                const uint16_t *f = frame(k >> 3);
-                if (!f || !hd_frame(k >> 3)) continue;
+                const uint16_t *f = frame_ready(k >> 3);
+                if (!f || !hd_frame_ready(k >> 3)) continue;
                 int s = tile_shift(k, tx, ty), h = 0;
                 for (int y = ty * 8; y < ty * 8 + 8; y++) {
                     int sy = y + wk.vy;
@@ -711,8 +743,8 @@ static void near_part(int sy0, int sy1)
             bool set = false;
             for (int alt = 0; alt < 2; alt++) {
                 int k = y >= 0 && y < 240 ? (alt ? wk.tile_k2 : wk.tile_k)[ty][x >> 3] : -1;
-                const uint16_t *f = k >= 0 ? frame(k >> 3) : NULL;
-                const uint32_t *hd = k >= 0 ? hd_frame(k >> 3) : NULL;
+                const uint16_t *f = k >= 0 ? frame_ready(k >> 3) : NULL;
+                const uint32_t *hd = k >= 0 ? hd_frame_ready(k >> 3) : NULL;
                 if (!f || !hd) continue;
                 uint16_t p = fb[sy * 320 + x] & 0x7fff;
                 int s = tile_shift(k, x >> 3, ty), best = 99;
@@ -748,7 +780,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
     int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
     if (cam > last) cam = last;
-    hd_prefetch((cam + 4) >> 3);
+    if (!hd_prefetch((cam + 4) >> 3)) return NULL;
     int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
 
     // The screen shakes on a heavy hit: the whole picture moves up or down a
@@ -757,7 +789,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
     // First by exact matches; when few pixels match (the picture is
     // recoloured: darkened, a red flash) by correlation of brightness.
     // the background pixels sampled, which don't depend on the offset
-    // (0x8000: none, as at the picture's edge)
+    // (smp_ok[di]: false where the camera position has no frame)
     enum { SY0 = 16, SY1 = 224, SX0 = 8, SX1 = 312, NSY = (SY1 - SY0 + 3) / 4, NSX = (SX1 - SX0 + 2) / 3 };
     static uint16_t smp[3][NSY][NSX];
     bool smp_ok[3];
