@@ -488,6 +488,7 @@ static struct {
     uint8_t (*lut)[32];         // colour table (lut_prepare'd), or NULL
     bool tinted;
     int *row_k;
+    int row_h[30];              // pixels matched at row_k
     int tile_k[30][40], tile_k2[30][40];
     uint8_t near[240][320];
 } wk;
@@ -512,6 +513,7 @@ static void search_part(int ty0, int ty1)
             if (hits > best_hits) { best_hits = hits; best = k; }
         }
         wk.row_k[ty] = best;
+        wk.row_h[ty] = best >= 0 ? best_hits : 0;
     }
 }
 
@@ -769,27 +771,15 @@ static void near_part(int sy0, int sy1)
     }
 }
 
-const uint32_t *hdbg_render(int *out_w, int *out_h)
+// The screen shakes on a heavy hit: the whole picture moves up or down a
+// few pixels, which the scroll variable doesn't say. The offset to add to
+// vy that matches best, around camera position cam.
+static int find_shake(const uint16_t *fb, int cam, int last, int vy)
 {
-    if (!cfg.hd_backgrounds || !game.bg_table || !game.bg_camera || !game.bg_camera_div) return NULL;
-    if (!stage_check() || !st.have_dir) return NULL;
-
-    const uint16_t *fb = video_base();
-    int stage = ram2[game.bg_stage];
-    uint16_t div;
-    memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
-    int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
-    if (cam > last) cam = last;
-    if (!hd_prefetch((cam + 4) >> 3)) return NULL;
-    int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
-
-    // The screen shakes on a heavy hit: the whole picture moves up or down a
-    // few pixels, which the scroll variable doesn't say. Find the offset that
-    // matches best, around the camera position.
     // First by exact matches; when few pixels match (the picture is
     // recoloured: darkened, a red flash) by correlation of brightness.
-    // the background pixels sampled, which don't depend on the offset
-    // (smp_ok[di]: false where the camera position has no frame)
+    // The background pixels sampled, which don't depend on the offset
+    // (smp_ok[di]: false where the camera position has no frame).
     enum { SY0 = 16, SY1 = 224, SX0 = 8, SX1 = 312, NSY = (SY1 - SY0 + 3) / 4, NSX = (SX1 - SX0 + 2) / 3 };
     static uint16_t smp[3][NSY][NSX];
     bool smp_ok[3];
@@ -826,7 +816,7 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
             }
             if (h > best_h || (h == best_h && abs(dy) < abs(best_dy))) { best_h = h; best_dy = dy; }
         }
-        if (best_h * 10 >= total) { vy += best_dy; goto shake_done; }   // a third of one position
+        if (best_h * 10 >= total) return best_dy;   // a third of one position
     }
     {
         static float pa[NSY * NSX], pb[NSY * NSX];
@@ -862,9 +852,27 @@ const uint32_t *hdbg_render(int *out_w, int *out_h)
             }
             if (c > best_c + 1e-9 || (c > best_c - 1e-9 && abs(dy) < abs(best_dy))) { best_c = c; best_dy = dy; }
         }
-        vy += best_dy;
+        return best_dy;
     }
-shake_done:;
+}
+
+const uint32_t *hdbg_render(int *out_w, int *out_h)
+{
+    if (!cfg.hd_backgrounds || !game.bg_table || !game.bg_camera || !game.bg_camera_div) return NULL;
+    if (!stage_check() || !st.have_dir) return NULL;
+
+    const uint16_t *fb = video_base();
+    int stage = ram2[game.bg_stage];
+    uint16_t div;
+    memcpy(&div, &ram2[game.bg_camera_div + stage * 2], 2);
+    int cam = div ? (int)(rd32(game.bg_camera) / div) : 0, last = (st.frames - 1) * 8;
+    if (cam > last) cam = last;
+    if (!hd_prefetch((cam + 4) >> 3)) return NULL;
+    int vy = game.bg_vscroll ? (int8_t)ram2[game.bg_vscroll] : 0;
+
+    int vy0 = vy;
+    vy += find_shake(fb, cam, last, vy0);
+
 
     // The game sometimes recolours the whole background (darkened during a
     // finishing move, a red flash when a fighter is out of energy): then no
@@ -875,6 +883,32 @@ shake_done:;
     for (int c = 0; c < 3; c++)
         for (int v = 0; v < 32; v++) lut[c][v] = (uint8_t)v;
     int row_k[30], row_ok = search_rows(fb, cam, last, vy, NULL, row_k);
+    // While the camera moves fast the game can still be showing a position
+    // more than half a step behind it, too far for find_shake's samples
+    // around the camera: then the offset is looked for again around the
+    // position most rows show.
+    {
+        int mode = -1, best = 0;
+        for (int ty = 0; ty < 30; ty++) {
+            int n = 0;
+            if (row_k[ty] < 0) continue;
+            for (int t = 0; t < 30; t++) n += row_k[t] == row_k[ty];
+            if (n > best) { best = n; mode = row_k[ty]; }
+        }
+        // kept only if most rows then match exactly (not recoloured) and
+        // more pixels match than before
+        if (mode >= 0 && abs(mode - cam) > 4) {
+            int vy2 = vy0 + find_shake(fb, mode, last, vy0);
+            if (vy2 != vy) {
+                int h1 = 0, h2 = 0, rk2[30];
+                for (int ty = 0; ty < 30; ty++) h1 += wk.row_h[ty];
+                int ok2 = search_rows(fb, cam, last, vy2, NULL, rk2);
+                for (int ty = 0; ty < 30; ty++) h2 += wk.row_h[ty];
+                if (ok2 >= 20 && h2 > h1) { vy = vy2; row_ok = ok2; memcpy(row_k, rk2, sizeof row_k); }
+                else search_rows(fb, cam, last, vy, NULL, row_k);   // as it was
+            }
+        }
+    }
     bool tinted = false, redraw = false;
     if (row_ok < 20) {
         int k0[30];
