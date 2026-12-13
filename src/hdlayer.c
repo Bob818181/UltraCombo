@@ -715,7 +715,22 @@ static struct {
     bool has_log[NLOGS];
     uint32_t *out;
     int W, H, S;
+    int tint[3];                    // the game's darkening, 5-bit steps off red, green, blue
+    uint32_t tint8[3];              // the same in 8-bit steps
 } cp;
+
+// the game darkens the whole background at times, a step off each channel
+static inline uint16_t tinted(uint16_t p, const int d[3])
+{
+    int r = (p & 31) - d[0], g = (p >> 5 & 31) - d[1], b = (p >> 10 & 31) - d[2];
+    return (uint16_t)((r < 0 ? 0 : r) | (g < 0 ? 0 : g) << 5 | (b < 0 ? 0 : b) << 10);
+}
+
+static inline uint32_t darken(uint32_t c)
+{
+    int r = (int)(c >> 16 & 255) - (int)cp.tint8[0], g = (int)(c >> 8 & 255) - (int)cp.tint8[1], b = (int)(c & 255) - (int)cp.tint8[2];
+    return (uint32_t)(r < 0 ? 0 : r) << 16 | (uint32_t)(g < 0 ? 0 : g) << 8 | (uint32_t)(b < 0 ? 0 : b);
+}
 
 static inline uint32_t over(uint32_t dst, uint32_t src)
 {
@@ -803,6 +818,8 @@ static void compose_rows(int y0, int y1)
                     if (u >= 0 && u < vw) bgrow[X] = over(bgrow[X], vr[u]);
                 }
             }
+            if (cp.tint8[0] | cp.tint8[1] | cp.tint8[2])
+                for (int X = 0; X < W; X++) bgrow[X] = darken(bgrow[X]);
             for (int x = 0; x < 320; x++) {
                 if (cp.bg[sy][x] == 2) for (int i = 0; i < S; i++) o[x * S + i] = bgrow[x * S + i] >> 1 & 0x7f7f7f;
                 else if (cp.bg[sy][x]) { if (bgrow != o) memcpy(&o[x * S], &bgrow[x * S], (size_t)S * 4); }
@@ -817,7 +834,7 @@ static void classify_rows(int y0, int y1)
 {
     for (int y = y0; y < y1; y++)
         for (int x = 0; x < 320; x++) {
-            uint16_t p = cp.fb[y * 320 + x] & 0x7fff, r = cp.rec[y][x] & 0x7fff;
+            uint16_t p = cp.fb[y * 320 + x] & 0x7fff, r = tinted(cp.rec[y][x] & 0x7fff, cp.tint);
             cp.bg[y][x] = !cp.have[y][x] ? 0 : p == r ? 1 : p == (r & 0x7bde) >> 1 && r ? 2 : 0;
         }
 }
@@ -859,7 +876,35 @@ const uint32_t *hdlayer_render(int *out_w, int *out_h)
                 hits += redone[k].have[y][x] && (fb[y * 320 + x] & 0x7fff) == (redone[k].rec[y][x] & 0x7fff);
         if (hits > best_hits) { best_hits = hits; best = i; best_slot = k; }
     }
+    int tint[3] = { 0, 0, 0 };
+    if (best_hits < 114 * 160 / 8)        // darkened? then by how much, the commonest step
+        for (int i = 0; i < HIST; i++) {
+            const note_t *n = &st.hist[i];
+            if (!n->valid) continue;
+            int k = redo_cached(n);
+            if (k < 0) continue;
+            int hist[3][32] = { { 0 } }, d[3];
+            for (int y = 12; y < 240; y += 2)
+                for (int x = 0; x < 320; x += 2) {
+                    if (!redone[k].have[y][x]) continue;
+                    uint16_t p = fb[y * 320 + x], r = redone[k].rec[y][x];
+                    int dr = (r & 31) - (p & 31), dg = (r >> 5 & 31) - (p >> 5 & 31), db = (r >> 10 & 31) - (p >> 10 & 31);
+                    if (dr < 0 || dg < 0 || db < 0) continue;
+                    hist[0][dr]++; hist[1][dg]++; hist[2][db]++;
+                }
+            for (int c = 0; c < 3; c++) {
+                d[c] = 0;
+                for (int v = 1; v < 32; v++) if (hist[c][v] > hist[c][d[c]]) d[c] = v;
+            }
+            if (!(d[0] | d[1] | d[2])) continue;
+            int hits = 0;
+            for (int y = 12; y < 240; y += 2)
+                for (int x = 0; x < 320; x += 2)
+                    hits += redone[k].have[y][x] && (fb[y * 320 + x] & 0x7fff) == tinted(redone[k].rec[y][x] & 0x7fff, d);
+            if (hits > best_hits) { best_hits = hits; best = i; best_slot = k; memcpy(tint, d, sizeof tint); }
+        }
     if (best < 0 || best_hits < 114 * 160 / 8) return NULL;   // hardly any background showing
+    for (int c = 0; c < 3; c++) { cp.tint[c] = tint[c]; cp.tint8[c] = (uint32_t)(tint[c] * 255 + 15) / 31; }
     const note_t *n = &st.hist[best];
     uint16_t (*rec)[320] = redone[best_slot].rec;
     uint8_t (*have)[320] = redone[best_slot].have;
