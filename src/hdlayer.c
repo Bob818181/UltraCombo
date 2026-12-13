@@ -37,6 +37,9 @@
 #define NHAZE 4
 #define SKY_MAX 128
 #define VIEWS 32
+#define POST_BACK VIEWS          // the posts at the ends of the bridge, after the log views
+#define POST_FRONT (VIEWS + 1)
+#define IMAGES (VIEWS + 2)
 #define HIST 6                  // vblanks remembered
 #define SKY_CACHE 12            // decoded HD sky frames kept
 
@@ -105,7 +108,7 @@ static struct {
     uint32_t *cliff;                // bmw*S x bmh*S, alpha in the top byte
     uint32_t *haze_hd;              // 320S x 51S
     int haze_w, haze_h;
-    struct { uint32_t *px; int w, h; } view[VIEWS];
+    struct { uint32_t *px; int w, h, mx, my; } view[IMAGES];   // mx, my: margin past the sprite
     bool sky_file[SKY_MAX];
     // Decoded HD sky frames. A new one is shown every other frame and takes
     // longer to decode than that, so a thread decodes the next ones ahead.
@@ -123,7 +126,7 @@ static void free_hd(void)
 {
     free(st.cliff); st.cliff = NULL;
     free(st.haze_hd); st.haze_hd = NULL;
-    for (int i = 0; i < VIEWS; i++) { free(st.view[i].px); st.view[i].px = NULL; }
+    for (int i = 0; i < IMAGES; i++) { free(st.view[i].px); st.view[i].px = NULL; }
     if (st.lock) SDL_LockMutex(st.lock);
     for (int i = 0; i < SKY_CACHE; i++) {
         free(st.sky_hd[i].px);
@@ -334,18 +337,27 @@ static bool redo_background(const note_t *n, uint16_t rec[240][320], uint8_t hav
 // a sprite's header: anchor, size; rows follow, bottom one first
 typedef struct { int ax, ay, w, h; uint32_t rows; } sprite_t;
 
+// a log view, or a post: the sprites' table holds the posts in a second
+// table (front ones in a third)
 static bool view_sprite(int v, sprite_t *s)
 {
-    uint32_t a = st.sprites + rd32(st.sprites + 8 + 4 * v);
+    uint32_t a;
+    if (v < VIEWS) a = st.sprites + rd32(st.sprites + 8 + 4 * v);
+    else {
+        a = st.sprites + rd32(st.sprites + 4);
+        if (v == POST_FRONT) a += rd32(a + 4);
+        a += rd32(a + 8);
+    }
     if (a + 8 > RAM2_SIZE) return false;
     s->ax = rd16s(a); s->ay = rd16s(a + 2); s->w = rd16s(a + 4); s->h = rd16s(a + 6);
     s->rows = a + 8;
     return s->w > 0 && s->w <= 512 && s->h > 0 && s->h <= 512;
 }
 
-// a log on screen: its view, scale (4096 = the sprite's size) and where
-// its sprite's anchor goes, in 1/4096 pixels
-typedef struct { int view; int sc; int x12, y12; } log_t;
+// a log or post on screen: its image, scale (4096 = the sprite's size) and where
+// its sprite's anchor goes, in 1/4096 pixels. A mirrored one is drawn
+// leftwards from x12.
+typedef struct { int view; int sc; int x12, y12; bool mirror; } log_t;
 
 static bool log_at(const note_t *n, int k, log_t *o)
 {
@@ -354,12 +366,14 @@ static bool log_at(const note_t *n, int k, log_t *o)
     int s7 = (a >> 16) - 16;
     if (s7 < 0) s7 = 0;
     if (s7 > 287) s7 = 287;
-    o->view = (s7 / 10) ^ 31;
+    // 0, 1: front posts; 2, 3: back ones; the odd ones mirrored
+    o->view = k < 2 ? POST_FRONT : k < 4 ? POST_BACK : (s7 / 10) ^ 31;
+    o->mirror = k < 4 && (k & 1);
     o->sc = c >> 9;
     if (o->sc < 1024 || o->sc > 8191) return false;
     sprite_t s;
     if (!view_sprite(o->view, &s)) return false;
-    o->x12 = (a >> 8) * 16 + 2048 - s.ax * o->sc;
+    o->x12 = (a >> 8) * 16 + 2048 + (o->mirror ? s.ax : -s.ax) * o->sc;
     o->y12 = (b >> 8) * 16 + 2048 + s.ay * o->sc;
     return true;
 }
@@ -397,11 +411,11 @@ static void draw_log(const log_t *g, uint16_t rec[240][320], uint8_t have[240][3
             } while (t2 <= 4095);
         if (y < 0 || y >= 240) continue;
         uint32_t p = cur + 1, end = cur + ram2[cur];
-        int t0 = g->x12 & 0xfff, x = x0;
+        int t0 = g->mirror ? (g->x12 & 0xfff) ^ 0xfff : g->x12 & 0xfff, x = x0, dx = g->mirror ? -1 : 1;
         while (p + 3 <= end && end <= RAM2_SIZE) {
             int fl = (int8_t)ram2[p], skip = ram2[p + 1], cnt = ram2[p + 2];
             p += 3;
-            t0 += skip * sc; x += t0 >> 12; t0 &= 0xfff;
+            t0 += skip * sc; x += dx * (t0 >> 12); t0 &= 0xfff;
             bool first = true;
             uint16_t last = 0;
             for (int q = 0; q < cnt && p + q < RAM2_SIZE; q++) {
@@ -410,10 +424,11 @@ static void draw_log(const log_t *g, uint16_t rec[240][320], uint8_t have[240][3
                 uint16_t c = rd16(st.pal + ram2[p + q]);
                 if (first) {
                     int e = (fl & 6) >> 1;
-                    if (e && x - 1 >= 0 && x - 1 < 320) { rec[y][x - 1] = edge(e, rec[y][x - 1], c); have[y][x - 1] = mark; }
+                    int xe = x - dx;
+                    if (e && xe >= 0 && xe < 320) { rec[y][xe] = edge(e, rec[y][xe], c); have[y][xe] = mark; }
                     first = false;
                 }
-                for (int i = t0 >> 12; i > 0; i--, x++)
+                for (int i = t0 >> 12; i > 0; i--, x += dx)
                     if (x >= 0 && x < 320) { rec[y][x] = c; have[y][x] = mark; }
                 t0 &= 0xfff; last = c;
             }
@@ -424,13 +439,17 @@ static void draw_log(const log_t *g, uint16_t rec[240][320], uint8_t have[240][3
     }
 }
 
+// the back posts, the logs, then the front posts
+static inline int draw_order(int i) { return i < NLOGS - 4 ? i + 2 : i - (NLOGS - 4); }
+
 // Everything the game draws before the fighters. A log with no HD image
 // isn't counted as background: the game's pixels show there.
 static bool redo_all(const note_t *n, uint16_t rec[240][320], uint8_t have[240][320])
 {
     if (!redo_background(n, rec, have)) return false;
-    for (int k = 4; k < 44; k++) {
+    for (int i = 0; i < NLOGS - 2; i++) {
         log_t g;
+        int k = draw_order(i);
         if (log_at(n, k, &g)) draw_log(&g, rec, have, st.view[g.view].px != NULL);
     }
     return true;
@@ -568,14 +587,23 @@ static bool load_layers(void)
         }
         st.haze_w = hw * S; st.haze_h = hh * S;
     }
-    for (int v = 0; v < VIEWS; v++) {
+    // the sprite's size times S, or more by the same margin on each side
+    // (a picture that reaches past the sprite)
+    for (int v = 0; v < IMAGES; v++) {
         char name[32];
-        snprintf(name, sizeof name, "log_%02d.png", v);
+        if (v < VIEWS) snprintf(name, sizeof name, "log_%02d.png", v);
+        else snprintf(name, sizeof name, "post_%s.png", v == POST_BACK ? "back" : "front");
         sprite_t s;
-        bool ok = view_sprite(v, &s);
-        int vw = ok ? s.w * S : 0, vh = ok ? s.h * S : 0;
-        if (ok) st.view[v].px = load_png(name, &vw, &vh);
+        int vw = 0, vh = 0;
+        if (!view_sprite(v, &s)) continue;
+        uint32_t *px = load_png(name, &vw, &vh);
+        if (px && (vw < s.w * S || vh < s.h * S || (vw - s.w * S) & 1 || (vh - s.h * S) & 1)) {
+            fprintf(stderr, "hd backgrounds: %s is %dx%d, should be %dx%d or more by an even number\n", name, vw, vh, s.w * S, s.h * S);
+            free(px); px = NULL;
+        }
+        st.view[v].px = px;
         st.view[v].w = vw; st.view[v].h = vh;
+        st.view[v].mx = (vw - s.w * S) / 2; st.view[v].my = (vh - s.h * S) / 2;
     }
     bool files[SKY_MAX] = { 0 };
     for (int i = 0; i < st.ly.sky_frames; i++) {
@@ -749,6 +777,8 @@ static inline uint32_t add_sat(uint32_t a, uint32_t b)
     return (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (c > 255 ? 255 : c);
 }
 
+static inline long floordiv(long a, long b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
 static void compose_rows(int y0, int y1)
 {
     const note_t *n = cp.n;
@@ -802,19 +832,22 @@ static void compose_rows(int y0, int y1)
                     for (int X = hx < 0 ? 0 : hx; X < W && X - hx < st.haze_w; X++) bgrow[X] = add_sat(bgrow[X], hz[X - hx]);
                 }
             // logs, upright images whose bottom row is the sprite's row 0
-            for (int k = 4; k < 44; k++) {
+            for (int i = 0; i < NLOGS - 2; i++) {
+                int k = draw_order(i);
                 if (!cp.has_log[k]) continue;
                 const log_t *g = &cp.logs[k];
                 const uint32_t *v = st.view[g->view].px;
-                int vw = st.view[g->view].w, vh = st.view[g->view].h;
-                // HD row below the sprite's origin row, in sprite pixels * S
-                long jj = ((long)(g->y12 >> 12) * S + S - 1 - Y) * 4096 / g->sc;
+                int vw = st.view[g->view].w, vh = st.view[g->view].h, mx = st.view[g->view].mx, my = st.view[g->view].my;
+                // HD row below the sprite's origin row, in sprite pixels * S, from the picture's bottom
+                long jj = floordiv(((long)(g->y12 >> 12) * S + S - 1 - Y) * 4096, g->sc) + my;
                 if (jj < 0 || jj >= vh) continue;
                 const uint32_t *vr = &v[(size_t)(vh - 1 - jj) * vw];
-                long xs = (long)(g->x12 >> 12) * S;
-                long xe = xs + (long)vw * g->sc / 4096 + 1;
-                for (long X = xs < 0 ? 0 : xs; X < W && X < xe; X++) {
-                    long u = (X - xs) * 4096 / g->sc;
+                // the column of the sprite's first (last, mirrored) pixel, and the picture's span
+                long xs = (long)(g->x12 >> 12) * S + (g->mirror ? S - 1 : 0);
+                long span = (long)vw * g->sc / 4096 + 2, reach = (long)mx * g->sc / 4096 + 1;
+                long x0 = g->mirror ? xs - span + reach : xs - reach, x1 = x0 + span + 1;
+                for (long X = x0 < 0 ? 0 : x0; X < W && X < x1; X++) {
+                    long u = floordiv((g->mirror ? xs - X : X - xs) * 4096, g->sc) + mx;
                     if (u >= 0 && u < vw) bgrow[X] = over(bgrow[X], vr[u]);
                 }
             }
@@ -928,7 +961,7 @@ const uint32_t *hdlayer_render(int *out_w, int *out_h)
     uint64_t t_sky = SDL_GetPerformanceCounter();
     if (!cp.sky) return NULL;
     for (int k = 0; k < NLOGS; k++)
-        cp.has_log[k] = k >= 4 && k < 44 && log_at(n, k, &cp.logs[k]) && st.view[cp.logs[k].view].px;
+        cp.has_log[k] = k < NLOGS - 2 && log_at(n, k, &cp.logs[k]) && st.view[cp.logs[k].view].px;
     cp.n = n; cp.fb = fb; cp.out = out; cp.W = W; cp.H = H; cp.S = S;
     hd_par_rows(compose_rows, 240);
     if (getenv("KI2_LOG_HD")) {         // what was matched, and the time taken
