@@ -739,6 +739,7 @@ static struct {
     const uint16_t *fb;
     uint8_t bg[240][320], m2[240][320];
     float sh[240][320];             // how much in shadow, smoothed over the background
+    uint8_t edge[240][320];         // near a shadow's edge
     uint16_t (*rec)[320];
     uint8_t (*have)[320];
     log_t logs[NLOGS];
@@ -773,10 +774,12 @@ static inline uint32_t over(uint32_t dst, uint32_t src)
     return r << 16 | g << 8 | b;
 }
 
+// channel by channel up to 255, two channels at a time
 static inline uint32_t add_sat(uint32_t a, uint32_t b)
 {
-    uint32_t r = (a >> 16 & 255) + (b >> 16 & 255), g = (a >> 8 & 255) + (b >> 8 & 255), c = (a & 255) + (b & 255);
-    return (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (c > 255 ? 255 : c);
+    uint32_t rb = (a & 0xff00ff) + (b & 0xff00ff), g = (a & 0xff00) + (b & 0xff00);
+    uint32_t orb = rb & 0x1000100, og = g & 0x10000;
+    return ((rb | (orb - (orb >> 8))) & 0xff00ff) | ((g | (og - (og >> 8))) & 0xff00);
 }
 
 // The game shades whole pixels; drawn S times larger that's a staircase. The
@@ -817,6 +820,12 @@ static inline bool shadow_edge(int x, int y)
     return sh_at(x - 1, y) != c || sh_at(x + 1, y) != c || sh_at(x, y - 1) != c || sh_at(x, y + 1) != c;
 }
 
+static void edge_rows(int y0, int y1)
+{
+    for (int y = y0; y < y1; y++)
+        for (int x = 0; x < 320; x++) cp.edge[y][x] = cp.bg[y][x] && shadow_edge(x, y);
+}
+
 static void soft_shadow(uint32_t *o, const uint32_t *bgrow, int x, int Y)
 {
     int S = cp.S;
@@ -839,6 +848,9 @@ static void soft_shadow(uint32_t *o, const uint32_t *bgrow, int x, int Y)
 
 static inline long floordiv(long a, long b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
+// Only the columns where the background shows are drawn, and the sky only
+// where the cliff doesn't cover it; the pictures are stepped through in
+// 1/65536 pixels rather than divided for each pixel.
 static void compose_rows(int y0, int y1)
 {
     const note_t *n = cp.n;
@@ -848,39 +860,49 @@ static void compose_rows(int y0, int y1)
     int skyh = l->sky_rows * S;
     int shift = l->sky_step ? 2 * n->step * S : 0;
     int cx0 = bitmap_col(n) * S, cy0 = (base + l->top_dst - l->top_src) * S;
-    uint32_t row[320 * 16];
+    int cw = st.bmw * S;
+    bool tint = cp.tint8[0] | cp.tint8[1] | cp.tint8[2];
+    uint32_t row[320 * 16], fgrow[320 * 16];
     for (int sy = y0; sy < y1; sy++) {
-        bool any = false;
-        for (int x = 0; x < 320; x++) any |= cp.bg[sy][x];
+        // the game's own pixels, S times over
+        for (int x = 0; x < 320; x++) { uint32_t c = rgb(cp.fb[sy * 320 + x]); for (int i = 0; i < S; i++) fgrow[x * S + i] = c; }
+        int first = 320, last = -1;
+        for (int x = 0; x < 320; x++)
+            if (cp.bg[sy][x]) { if (first > x) first = x; last = x; }
         for (int j = 0; j < S; j++) {
             int Y = sy * S + j;
             uint32_t *o = &cp.out[(size_t)Y * W];
-            if (!any) {
-                for (int x = 0; x < 320; x++) { uint32_t c = rgb(cp.fb[sy * 320 + x]); for (int i = 0; i < S; i++) o[x * S + i] = c; }
-                continue;
-            }
+            if (last < 0) { memcpy(o, fgrow, (size_t)W * 4); continue; }
             uint32_t *bgrow = W <= 320 * 16 ? row : o;
-            // sky: the top rows stretched as the game does, the last repeated
-            int hr;
-            if (l->sky_extend && Y < (t7 + 4) * S) hr = (Y - (t7 - 8) * S) / 3;
-            else hr = Y - t7 * S;
-            if (hr < 0) hr = 0;
-            if (hr >= skyh) hr = skyh - 1;
-            const uint32_t *sk = &cp.sky[(size_t)hr * W];
-            for (int X = 0; X < W; X++) {
-                int sx = X + shift;
-                bgrow[X] = sk[sx < W ? sx : W - 1] & 0xffffff;
+            int lo = first * S, hi = (last + 1) * S;          // the HD columns needed
+            // cliff first: where it's opaque the sky isn't needed
+            int cr = Y - cy0, clo = lo, chi = lo;
+            bool in_cliff = cr >= 0 && cr < st.bmh * S, opaque = in_cliff && cr >= l->main_src * S;
+            if (in_cliff) {
+                clo = -cx0 > lo ? -cx0 : lo; chi = cw - cx0 < hi ? cw - cx0 : hi;
+                if (chi < clo) chi = clo;
             }
-            // cliff
-            int cr = Y - cy0;
-            if (cr >= 0 && cr < st.bmh * S) {
-                const uint32_t *c = &st.cliff[(size_t)cr * st.bmw * S];
-                bool opaque = cr >= (l->main_src * S);
-                for (int X = 0; X < W; X++) {
-                    int cx = X + cx0;
-                    if (cx < 0 || cx >= st.bmw * S) continue;
-                    bgrow[X] = opaque ? c[cx] & 0xffffff : over(bgrow[X], c[cx]);
+            // sky: the top rows stretched as the game does, the last repeated
+            if (!opaque || clo > lo || chi < hi) {
+                int hr;
+                if (l->sky_extend && Y < (t7 + 4) * S) hr = (Y - (t7 - 8) * S) / 3;
+                else hr = Y - t7 * S;
+                if (hr < 0) hr = 0;
+                if (hr >= skyh) hr = skyh - 1;
+                const uint32_t *sk = &cp.sky[(size_t)hr * W];
+                // all of [lo, hi), or the ends the opaque cliff leaves
+                for (int part = 0; part < 2; part++) {
+                    int a0 = part ? (opaque ? chi : hi) : lo, a1 = part ? hi : (opaque ? clo : hi);
+                    for (int X = a0; X < a1; X++) {
+                        int sx = X + shift;
+                        bgrow[X] = sk[sx < W ? sx : W - 1] & 0xffffff;
+                    }
                 }
+            }
+            if (in_cliff) {
+                const uint32_t *c = &st.cliff[(size_t)cr * cw];
+                if (opaque) for (int X = clo; X < chi; X++) bgrow[X] = c[X + cx0] & 0xffffff;
+                else for (int X = clo; X < chi; X++) bgrow[X] = over(bgrow[X], c[X + cx0]);
             }
             // haze
             if (st.haze_hd)
@@ -889,7 +911,8 @@ static void compose_rows(int y0, int y1)
                     int r = Y - hy;
                     if (n->haze[i][2] * S != st.haze_w || r < 0 || r >= st.haze_h) continue;
                     const uint32_t *hz = &st.haze_hd[(size_t)r * st.haze_w];
-                    for (int X = hx < 0 ? 0 : hx; X < W && X - hx < st.haze_w; X++) bgrow[X] = add_sat(bgrow[X], hz[X - hx]);
+                    int a0 = hx > lo ? hx : lo, a1 = hx + st.haze_w < hi ? hx + st.haze_w : hi;
+                    for (int X = a0; X < a1; X++) if (hz[X - hx] & 0xffffff) bgrow[X] = add_sat(bgrow[X], hz[X - hx]);
                 }
             // logs, upright images whose bottom row is the sprite's row 0
             for (int i = 0; i < NLOGS - 2; i++) {
@@ -906,19 +929,30 @@ static void compose_rows(int y0, int y1)
                 long xs = (long)(g->x12 >> 12) * S + (g->mirror ? S - 1 : 0);
                 long span = (long)vw * g->sc / 4096 + 2, reach = (long)mx * g->sc / 4096 + 1;
                 long x0 = g->mirror ? xs - span + reach : xs - reach, x1 = x0 + span + 1;
-                for (long X = x0 < 0 ? 0 : x0; X < W && X < x1; X++) {
-                    long u = floordiv((g->mirror ? xs - X : X - xs) * 4096, g->sc) + mx;
+                if (x0 < lo) x0 = lo;
+                if (x1 > hi) x1 = hi;
+                if (x0 >= x1) continue;
+                // u = (X - xs) * 4096 / sc (mirrored: xs - X), in 1/65536
+                int64_t step = ((int64_t)4096 << 16) / g->sc, du = g->mirror ? -step : step;
+                int64_t u16 = (g->mirror ? xs - x0 : x0 - xs) * step + ((int64_t)mx << 16);
+                for (long X = x0; X < x1; X++, u16 += du) {
+                    int64_t u = u16 >> 16;
                     if (u >= 0 && u < vw) bgrow[X] = over(bgrow[X], vr[u]);
                 }
             }
-            if (cp.tint8[0] | cp.tint8[1] | cp.tint8[2])
-                for (int X = 0; X < W; X++) bgrow[X] = darken(bgrow[X]);
-            for (int x = 0; x < 320; x++) {
-                if (cp.bg[sy][x] && shadow_edge(x, sy)) { soft_shadow(o, bgrow, x, Y); continue; }
-                if (cp.bg[sy][x] == 2) for (int i = 0; i < S; i++) o[x * S + i] = bgrow[x * S + i] >> 1 & 0x7f7f7f;
-                else if (cp.bg[sy][x] == 3) for (int i = 0; i < S; i++) { uint32_t c = bgrow[x * S + i]; o[x * S + i] = c - (c >> 2 & 0x3f3f3f); }
-                else if (cp.bg[sy][x]) { if (bgrow != o) memcpy(&o[x * S], &bgrow[x * S], (size_t)S * 4); }
-                else { uint32_t c = rgb(cp.fb[sy * 320 + x]); for (int i = 0; i < S; i++) o[x * S + i] = c; }
+            if (tint)
+                for (int X = lo; X < hi; X++) bgrow[X] = darken(bgrow[X]);
+            // runs of the game's pixels or plain background are copied whole
+            for (int x = 0; x < 320;) {
+                uint8_t c0 = cp.bg[sy][x];
+                if (cp.edge[sy][x]) { soft_shadow(o, bgrow, x, Y); x++; continue; }
+                if (c0 == 2) { for (int i = 0; i < S; i++) o[x * S + i] = bgrow[x * S + i] >> 1 & 0x7f7f7f; x++; continue; }
+                if (c0 == 3) { for (int i = 0; i < S; i++) { uint32_t c = bgrow[x * S + i]; o[x * S + i] = c - (c >> 2 & 0x3f3f3f); } x++; continue; }
+                int e = x + 1;
+                while (e < 320 && cp.bg[sy][e] == c0 && !cp.edge[sy][e]) e++;
+                if (c0) { if (bgrow != o) memcpy(&o[x * S], &bgrow[x * S], (size_t)(e - x) * S * 4); }
+                else memcpy(&o[x * S], &fgrow[x * S], (size_t)(e - x) * S * 4);
+                x = e;
             }
         }
     }
@@ -1011,6 +1045,7 @@ const uint32_t *hdlayer_render(int *out_w, int *out_h)
     hd_par_rows(tidy_rows, 240);
     memcpy(cp.bg, cp.m2, sizeof cp.m2);
     hd_par_rows(shade_rows, 240);
+    hd_par_rows(edge_rows, 240);
 
     int S = st.S, W = 320 * S, H = 240 * S;
     static uint32_t *out;

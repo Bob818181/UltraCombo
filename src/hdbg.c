@@ -655,17 +655,25 @@ static void compose_rows(int y0, int y1)
     }
 }
 
-// Runs fn over rows 0..n split between this thread and a few helpers.
+// Runs fn over rows 0..n split between this thread and a few helpers. Rows
+// cost very different amounts (sky against fighters), so each takes the
+// next few rows until none are left.
 #define HELPERS 3
 static struct {
     SDL_sem *go[HELPERS], *done;
-    int helpers, n;
+    int helpers, n, chunk;
+    SDL_atomic_t next;
     void (*fn)(int, int);
 } pool;
 
 static void pool_part(int i, int parts)
 {
-    pool.fn(pool.n * i / parts, pool.n * (i + 1) / parts);
+    (void)i; (void)parts;
+    for (;;) {
+        int a = SDL_AtomicAdd(&pool.next, pool.chunk);
+        if (a >= pool.n) break;
+        pool.fn(a, a + pool.chunk < pool.n ? a + pool.chunk : pool.n);
+    }
 }
 
 static int pool_thread(void *arg)
@@ -696,6 +704,8 @@ void hd_par_rows(void (*fn)(int, int), int n)
         }
     }
     pool.fn = fn; pool.n = n;
+    pool.chunk = n >= 120 ? 4 : 1;
+    SDL_AtomicSet(&pool.next, 0);
     for (int i = 0; i < pool.helpers; i++) SDL_SemPost(pool.go[i]);
     pool_part(0, pool.helpers + 1);
     for (int i = 0; i < pool.helpers; i++) SDL_SemWait(pool.done);
