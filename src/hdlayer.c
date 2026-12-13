@@ -29,6 +29,7 @@
 #include "mem.h"
 #include "third_party/stb_image.h"
 #include <SDL2/SDL.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -737,6 +738,7 @@ static struct {
     const uint32_t *sky;
     const uint16_t *fb;
     uint8_t bg[240][320], m2[240][320];
+    float sh[240][320];             // how much in shadow, smoothed over the background
     uint16_t (*rec)[320];
     uint8_t (*have)[320];
     log_t logs[NLOGS];
@@ -775,6 +777,64 @@ static inline uint32_t add_sat(uint32_t a, uint32_t b)
 {
     uint32_t r = (a >> 16 & 255) + (b >> 16 & 255), g = (a >> 8 & 255) + (b >> 8 & 255), c = (a & 255) + (b & 255);
     return (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (c > 255 ? 255 : c);
+}
+
+// The game shades whole pixels; drawn S times larger that's a staircase. The
+// shadow's share around each pixel, from the background pixels only (a
+// fighter's tell nothing), then scaled up smoothly and given a sharp but
+// smooth edge.
+static void shade_rows(int y0, int y1)
+{
+    static const int k[3] = { 1, 2, 1 };
+    for (int y = y0; y < y1; y++)
+        for (int x = 0; x < 320; x++) {
+            int num = 0, den = 0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++) {
+                    int yy = y + j, xx = x + i;
+                    if (yy < 0 || yy >= 240 || xx < 0 || xx >= 320 || !cp.bg[yy][xx]) continue;
+                    int w = k[i + 1] * k[j + 1];
+                    den += 2 * w; num += cp.bg[yy][xx] == 2 ? 2 * w : cp.bg[yy][xx] == 3 ? w : 0;
+                }
+            cp.sh[y][x] = den ? (float)num / den : 0;
+        }
+}
+
+static inline float sh_at(int x, int y)
+{
+    if (x < 0) x = 0;
+    if (x > 319) x = 319;
+    if (y < 0) y = 0;
+    if (y > 239) y = 239;
+    return cp.sh[y][x];
+}
+
+// near a shadow's edge: not all in or all out around it
+static inline bool shadow_edge(int x, int y)
+{
+    float c = sh_at(x, y);
+    if (c != 0.0f && c != 1.0f) return true;
+    return sh_at(x - 1, y) != c || sh_at(x + 1, y) != c || sh_at(x, y - 1) != c || sh_at(x, y + 1) != c;
+}
+
+static void soft_shadow(uint32_t *o, const uint32_t *bgrow, int x, int Y)
+{
+    int S = cp.S;
+    float fy = (Y + 0.5f) / S - 0.5f;
+    int y0 = (int)floorf(fy);
+    float ay = fy - y0;
+    for (int i = 0; i < S; i++) {
+        int X = x * S + i;
+        float fx = (X + 0.5f) / S - 0.5f;
+        int x0 = (int)floorf(fx);
+        float ax = fx - x0;
+        float v = (sh_at(x0, y0) * (1 - ax) + sh_at(x0 + 1, y0) * ax) * (1 - ay)
+                + (sh_at(x0, y0 + 1) * (1 - ax) + sh_at(x0 + 1, y0 + 1) * ax) * ay;
+        float t = (v - 0.3f) / 0.4f;
+        t = t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t);
+        uint32_t c = bgrow[X], m = (uint32_t)(256 - 128 * t);
+        o[X] = ((c >> 16 & 255) * m >> 8) << 16 | ((c >> 8 & 255) * m >> 8) << 8 | ((c & 255) * m >> 8);
+    }
 }
 
 static inline long floordiv(long a, long b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -854,7 +914,9 @@ static void compose_rows(int y0, int y1)
             if (cp.tint8[0] | cp.tint8[1] | cp.tint8[2])
                 for (int X = 0; X < W; X++) bgrow[X] = darken(bgrow[X]);
             for (int x = 0; x < 320; x++) {
+                if (cp.bg[sy][x] && shadow_edge(x, sy)) { soft_shadow(o, bgrow, x, Y); continue; }
                 if (cp.bg[sy][x] == 2) for (int i = 0; i < S; i++) o[x * S + i] = bgrow[x * S + i] >> 1 & 0x7f7f7f;
+                else if (cp.bg[sy][x] == 3) for (int i = 0; i < S; i++) { uint32_t c = bgrow[x * S + i]; o[x * S + i] = c - (c >> 2 & 0x3f3f3f); }
                 else if (cp.bg[sy][x]) { if (bgrow != o) memcpy(&o[x * S], &bgrow[x * S], (size_t)S * 4); }
                 else { uint32_t c = rgb(cp.fb[sy * 320 + x]); for (int i = 0; i < S; i++) o[x * S + i] = c; }
             }
@@ -862,13 +924,15 @@ static void compose_rows(int y0, int y1)
     }
 }
 
-// 1: background; 2: in a fighter's shadow, the background at half; 0: not
+// 1: background; 2: in a fighter's shadow, the background at half; 3: at
+// the shadow's soft edge, at 3/4; 0: not
 static void classify_rows(int y0, int y1)
 {
     for (int y = y0; y < y1; y++)
         for (int x = 0; x < 320; x++) {
             uint16_t p = cp.fb[y * 320 + x] & 0x7fff, r = tinted(cp.rec[y][x] & 0x7fff, cp.tint);
-            cp.bg[y][x] = !cp.have[y][x] ? 0 : p == r ? 1 : p == (r & 0x7bde) >> 1 && r ? 2 : 0;
+            cp.bg[y][x] = !cp.have[y][x] ? 0 : p == r ? 1 : !r ? 0 : p == (r & 0x7bde) >> 1 ? 2
+                        : p == r - ((r & 0x739c) >> 2) ? 3 : 0;
         }
 }
 
@@ -946,6 +1010,7 @@ const uint32_t *hdlayer_render(int *out_w, int *out_h)
     hd_par_rows(classify_rows, 240);
     hd_par_rows(tidy_rows, 240);
     memcpy(cp.bg, cp.m2, sizeof cp.m2);
+    hd_par_rows(shade_rows, 240);
 
     int S = st.S, W = 320 * S, H = 240 * S;
     static uint32_t *out;
